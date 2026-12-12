@@ -3,7 +3,7 @@
   const R = IvRemote;
   const $ = selector => document.querySelector(selector);
   const host = new URLSearchParams(location.hash.slice(1)).get('pair');
-  const storage = 'lyceum.remote.phone.' + location.pathname;
+  const storage = 'lyceum.remote.v3.phone.' + location.pathname;
   let channel, identity, key, epoch, pending, lastSeen = 0, ack = 0, stopped = false;
   function status(text) { $('#status').textContent = text; }
   function controls(enabled) { $('#prev').disabled = $('#next').disabled = !enabled; }
@@ -40,12 +40,11 @@
   function lost(limited) {
     if (stopped) return;
     epoch = null;
-    pending = null;
     controls(false);
     $('#retry').hidden = false;
-    status(limited === true ? 'Сервис исчерпал лимит сообщений. На экране доступны стрелки.' : 'Ожидаем экран. При восстановлении сети пульт подключится автоматически.');
+    status(limited === true ? 'Сервис временно ограничил запросы. На экране доступны стрелки.' : 'Ожидаем экран. При восстановлении сети пульт подключится автоматически.');
   }
-  let nextHello = 0, attempts = 0, lastProbe = 0, pendingSince = 0;
+  let nextHello = 0, attempts = 0, lastProbe = 0, pendingSince = 0, lastSend = 0;
   function hello() {
     if (stopped) return;
     attempts++;
@@ -81,7 +80,7 @@
         if (msg.type === 'resync') { lost(); hello(); return; }
         if (msg.type !== 'state' || !Number.isSafeInteger(msg.ack)) return;
         if (epoch === msg.epoch && msg.ack < ack) return;
-        if (epoch !== msg.epoch || (pending && msg.ack >= pending.seq)) pending = null;
+        if (pending && (pending.epoch !== msg.epoch || msg.ack >= pending.seq || Date.now() - pendingSince > 30000)) pending = null;
         epoch = msg.epoch;
         ack = msg.ack;
         show(msg.state);
@@ -96,7 +95,7 @@
   function command(direction) {
     if (!epoch || pending || stopped) return;
     controls(false);
-    pendingSince = Date.now();
+    pendingSince = lastSend = Date.now();
     pending = {type:'command', seq:ack + 1, direction, epoch};
     send(pending);
   }
@@ -106,9 +105,15 @@
     if (epoch && now - lastSeen > 630000) lost();
     if (!epoch) {
       if (attempts < 6 && now >= nextHello) hello();
-    } else if (pending && now - pendingSince > 7000) {
-      lost();
-      hello();
+    } else if (pending && now - lastSend > 4000) {
+      if (now - pendingSince > 30000) {
+        pending = null;
+        lost();
+        hello();
+      } else {
+        lastSend = now;
+        send(pending); // The screen applies this sequence number only once.
+      }
     } else if (!pending && now - Math.max(lastSeen, lastProbe) > 600000) {
       lastProbe = now;
       send({type:'ping', epoch});

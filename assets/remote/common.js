@@ -1,7 +1,6 @@
 /* Paired ECDH keys protect commands and slide state over HTTPS. */
 (() => {
   'use strict';
-  const relay = 'https://ntfy.sh';
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const curve = {name: 'ECDH', namedCurve: 'P-256'};
@@ -27,52 +26,108 @@
     return crypto.subtle.deriveKey({name:'ECDH', public:publicKey}, privateKey, {name:'AES-GCM',length:256}, false, ['encrypt','decrypt']);
   }
 
-  // Random per-show topic. The QR key stays in the two browsers, and each
-  // controller has its own ECDH key. The relay transports only AES-GCM frames.
+  // The QR contains the screen's public key. Both relays see a derived
+  // room name and ciphertext. Each phone uses its own ECDH key.
   async function channel({host, path, side, receive, online, offline}) {
-    const room = await digest('lyceum/remote/v2/' + path + '/' + host);
-    const url = relay + '/' + room;
+    const room = await digest('lyceum/remote/v3/' + path + '/' + host);
+    const socketId = await digest(room);
+    const notifyUrl = 'https://ntfy.sh/' + room;
+    const mux = io('https://multiplex.up.railway.app', {autoConnect:false, forceNew:true,
+      transports:['polling','websocket'], jsonp:false, timeout:7000, reconnectionDelayMax:30000});
     const aad = (from, client) => encoder.encode(room + '/' + from + '/' + client);
-    let stream, closed = false, receiving = Promise.resolve(), outgoing = Promise.resolve();
-    let writes = 0;
-    function onMessage(event) {
+    const receipts = new Map(), seen = new Set();
+    let stream, closed = false, available = false, writes = 0;
+    let receiving = Promise.resolve(), outgoing = Promise.resolve(), authenticated = 0;
+    function availability() {
+      if (closed) return;
+      const up = mux.connected || stream?.readyState === EventSource.OPEN;
+      if (available === up) return;
+      available = up;
+      if (up) online(); else offline();
+    }
+    function emit(frame) {
+      mux.emit('multiplex-statechanged', {secret:room, socketId, ...frame});
+    }
+    function incoming(frame, viaSocket) {
+      if (closed || !frame || frame.from !== (side === 'screen' ? 'phone' : 'screen')) return;
+      if (viaSocket && typeof frame.receipt === 'string') {
+        receipts.get(frame.receipt)?.(true);
+        return;
+      }
+      if (!isPublicKey(frame.client) || typeof frame.iv !== 'string' || frame.iv.length !== 16 ||
+          typeof frame.data !== 'string' || frame.data.length > 200000) return;
       receiving = receiving.then(async () => {
-        if (closed) return;
-        const frame = JSON.parse(JSON.parse(event.data).message);
-        if (!frame || frame.from !== (side === 'screen' ? 'phone' : 'screen') ||
-            !isPublicKey(frame.client) || typeof frame.iv !== 'string' || frame.iv.length !== 16 ||
-            typeof frame.data !== 'string' || frame.data.length > 5200) return;
-        const decrypt = async key => JSON.parse(decoder.decode(await crypto.subtle.decrypt({
-          name:'AES-GCM', iv:decode(frame.iv), additionalData:aad(frame.from, frame.client)
-        }, key, decode(frame.data))));
+        if (closed || seen.has(frame.iv)) return;
+        const decrypt = async key => {
+          const clear = await crypto.subtle.decrypt({name:'AES-GCM', iv:decode(frame.iv),
+            additionalData:aad(frame.from, frame.client)}, key, decode(frame.data));
+          const {message, receipt} = JSON.parse(decoder.decode(clear));
+          if (typeof receipt !== 'string' || receipt.length !== 22) throw new Error('Invalid frame');
+          authenticated++;
+          if (viaSocket && mux.connected) emit({from:side, receipt});
+          seen.add(frame.iv);
+          if (seen.size > 128) seen.delete(seen.values().next().value);
+          return message;
+        };
         await receive(frame.client, decrypt);
       }).catch(() => {}); // Invalid or unauthenticated input has no effect on a show.
     }
+    mux.on(socketId, frame => incoming(frame, true));
+    mux.on('connect', availability);
+    mux.on('disconnect', availability);
+    async function deliver(frame, receipt) {
+      if (mux.connected) {
+        // Only a peer that decrypted this frame can return the one-use receipt.
+        const delivered = await new Promise(resolve => {
+          const timer = setTimeout(() => resolve(false), 1800);
+          receipts.set(receipt, value => { clearTimeout(timer); resolve(value); });
+          emit(frame);
+        });
+        receipts.delete(receipt);
+        if (delivered || closed) return;
+      }
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), 8000);
+      try {
+        const response = await fetch(notifyUrl + '?cache=no&firebase=no', {method:'POST',
+          credentials:'omit', referrerPolicy:'no-referrer', redirect:'error', signal:abort.signal, body:JSON.stringify(frame)});
+        if (!response.ok) throw new Error(String(response.status));
+      } finally { clearTimeout(timer); }
+    }
     return {
       start() {
-        stream = new EventSource(url + '/sse');
-        stream.addEventListener('open', e => { if (e.data) online(); });
-        stream.onmessage = onMessage;
-        stream.onerror = () => { if (!closed) offline(); };
+        mux.connect();
+        stream = new EventSource(notifyUrl + '/sse');
+        stream.addEventListener('open', e => { if (e.data) availability(); });
+        stream.onmessage = event => {
+          try { incoming(JSON.parse(JSON.parse(event.data).message), false); } catch (_) {}
+        };
+        stream.onerror = availability;
       },
-      close() { closed = true; stream?.close(); },
+      close() {
+        closed = true;
+        stream?.close();
+        mux.off();
+        mux.disconnect();
+        for (const resolve of receipts.values()) resolve(false);
+        receipts.clear();
+      },
       send(client, key, message) {
-        if (closed || writes >= 3 || stream?.readyState !== EventSource.OPEN) return;
+        if (closed || writes >= 3) return;
+        const before = authenticated;
         writes++;
         outgoing = outgoing.then(async () => {
           if (closed) return;
           const iv = crypto.getRandomValues(new Uint8Array(12));
-          const data = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:aad(side, client)}, key, encoder.encode(JSON.stringify(message)));
-          if (closed) return;
-          const abort = new AbortController();
-          const timer = setTimeout(() => abort.abort(), 8000);
-          try {
-            const response = await fetch(url + '?cache=no&firebase=no', {method:'POST',
-              credentials:'omit', referrerPolicy:'no-referrer', redirect:'error', signal:abort.signal,
-              body:JSON.stringify({from:side, client, iv:encode(iv), data:encode(data)})});
-            if (!response.ok) throw new Error(String(response.status));
-          } finally { clearTimeout(timer); }
-        }).catch(error => { if (!closed) offline(error.message === '429'); }).finally(() => writes--);
+          const receipt = nonce();
+          const clear = encoder.encode(JSON.stringify({message,receipt}));
+          const data = await crypto.subtle.encrypt({name:'AES-GCM', iv, additionalData:aad(side, client)}, key, clear);
+          if (!closed) await deliver({from:side, client, iv:encode(iv), data:encode(data)}, receipt);
+        }).catch(error => {
+          if (!closed && before === authenticated && message.type !== 'busy' && message.type !== 'ended') {
+            offline(error.message === '429');
+          }
+        }).finally(() => writes--);
         return outgoing;
       }
     };

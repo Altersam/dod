@@ -6,7 +6,7 @@
   function load(path) { return new Promise((resolve,reject) => { const s=document.createElement('script'); s.src=new URL(path,base); s.onload=resolve; s.onerror=reject; document.head.append(s); }); }
   function ready() {
     if (!dependencies) {
-      dependencies = Promise.all([load('common.js?v=2'), load('vendor/qrcode-1.4.4.js')])
+      dependencies = Promise.all([load('common.js?v=3'), load('vendor/socket.io-2.5.0.js'), load('vendor/qrcode-1.4.4.js')])
         .catch(error => { dependencies = null; throw error; });
     }
     return dependencies;
@@ -25,7 +25,7 @@
     const onComputer = location.protocol === 'file:' || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
     const phoneRoot = onComputer && /^https:\/\/altersam\.github\.io\/(IV|dod)\/$/.test(published) ? published : localRoot;
     const remoteUrl = adapter.remoteUrl ? new URL(adapter.remoteUrl, base) : new URL('remote.html', phoneRoot);
-    const storage = 'lyceum.remote.screen.' + remoteUrl.pathname;
+    const storage = 'lyceum.remote.v3.screen.' + remoteUrl.pathname;
     let session, preparing = false, generation = 0, destroyed = false, connected = false;
     function mode(value) {
       if (value !== connected) adapter.setRemoteMode(value);
@@ -57,7 +57,7 @@
     }
     function lost(limited) {
       mode(false);
-      status.textContent = limited === true ? 'Сервис исчерпал лимит сообщений. На экране доступны стрелки.' : 'Ожидаем связь с пультом. На экране можно листать стрелками.';
+      status.textContent = limited === true ? 'Сервис временно ограничил запросы. На экране доступны стрелки.' : 'Ожидаем связь с пультом. На экране можно листать стрелками.';
     }
     function disconnect() {
       generation++;
