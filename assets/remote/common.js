@@ -86,13 +86,21 @@
         receipts.delete(receipt);
         if (delivered || closed) return;
       }
-      const abort = new AbortController();
-      const timer = setTimeout(() => abort.abort(), 8000);
-      try {
-        const response = await fetch(notifyUrl + '?cache=no&firebase=no', {method:'POST',
-          credentials:'omit', referrerPolicy:'no-referrer', redirect:'error', signal:abort.signal, body:JSON.stringify(frame)});
-        if (!response.ok) throw new Error(String(response.status));
-      } finally { clearTimeout(timer); }
+      const body = JSON.stringify(frame);
+      for (let attempt = 0; !closed; attempt++) {
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), 8000);
+        try {
+          const response = await fetch(notifyUrl + '?cache=no&firebase=no', {method:'POST',
+            credentials:'omit', referrerPolicy:'no-referrer', redirect:'error', signal:abort.signal, body});
+          if (response.ok) return;
+          if (response.status !== 429 || attempt >= 2 || (await response.json()).code !== 42901) {
+            throw new Error(String(response.status));
+          }
+        } finally { clearTimeout(timer); }
+        // A short request burst refills. A daily quota requires the operator's attention.
+        await new Promise(resolve => setTimeout(resolve, 5500 * (attempt + 1)));
+      }
     }
     return {
       start() {
@@ -113,7 +121,7 @@
         receipts.clear();
       },
       send(client, key, message) {
-        if (closed || writes >= 3) return;
+        if (closed || (writes >= 3 && message.type !== 'ended' && message.type !== 'leave')) return;
         const before = authenticated;
         writes++;
         outgoing = outgoing.then(async () => {
